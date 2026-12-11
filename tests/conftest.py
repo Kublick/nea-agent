@@ -37,6 +37,9 @@ class FakeLLM:
         self.raise_exc: Exception | None = None
         self.transcriptions: list[dict[str, Any]] = []
         self.transcript_text = "hola, tengo una clínica y se me llena el WhatsApp"
+        self.lecturas_de_imagen: list[str] = []
+        self.lectura_de_imagen = "Texto: Paquete Oro / $1,250 MXN\nMuestra: un volante con precios."
+        self.lectura_falla = False
 
     async def complete(
         self,
@@ -57,6 +60,12 @@ class FakeLLM:
             {"bytes": len(data), "mime": mime, "filename": filename}
         )
         return self.transcript_text
+
+    async def leer_imagen(self, data_uri: str) -> str:
+        self.lecturas_de_imagen.append(data_uri)
+        if self.lectura_falla:
+            raise RuntimeError("el modelo que lee no contestó")
+        return self.lectura_de_imagen
 
 
 def make_settings(**overrides: Any) -> Settings:
@@ -201,6 +210,7 @@ def crm_context(
     window_open: bool = True,
     conv_id: str = CRM_CONV_ID,
     ad_headline: str | None = None,
+    ad_body: str | None = None,
 ) -> dict[str, Any]:
     return {
         "contact": {
@@ -218,8 +228,8 @@ def crm_context(
             "handoffAt": None,
         },
         "lead": {"id": "ld_1", "stageName": "Nuevo"},
-        "adOrigen": {"headline": ad_headline, "hasCtwaClid": True}
-        if ad_headline
+        "adOrigen": {"headline": ad_headline, "body": ad_body, "hasCtwaClid": True}
+        if ad_headline or ad_body
         else None,
         "booking": {"next": None},
     }

@@ -104,6 +104,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "profesional": {
+                        "type": "string",
+                        "description": (
+                            "Opcional, solo si el negocio tiene PROFESIONALES "
+                            "en el contexto: el nombre de con quién quiere el "
+                            "lead. Sin él te doy los horarios de todos, cada "
+                            "uno dice con quién es."
+                        ),
+                    },
                     "fecha": {
                         "type": "string",
                         "description": (
@@ -245,6 +254,211 @@ MOVE_STAGE_SCHEMA: dict[str, Any] = {
 }
 
 
+def profesionales_del_contexto(context: dict[str, Any] | None) -> list[dict[str, str]]:
+    """vocero-cloud 233: los profesionales de `booking.agendas`; vacía con una sola agenda."""
+    booking = (context or {}).get("booking")
+    crudas = booking.get("agendas") if isinstance(booking, dict) else None
+    if not isinstance(crudas, list):
+        return []
+    out: list[dict[str, str]] = []
+    for a in crudas:
+        if not isinstance(a, dict):
+            continue
+        id_, name = a.get("id"), a.get("name")
+        if isinstance(id_, str) and id_ and isinstance(name, str) and name.strip():
+            desc = a.get("description")
+            out.append({"id": id_, "name": name.strip(), "description": desc.strip() if isinstance(desc, str) else ""})
+    return out
+
+
+# vocerocrm-cloud 243 — Fuentes de consulta: el catálogo o la lista de precios
+# del negocio, que no cabe en el conocimiento. El CRM las manda en
+# `sources` del contexto (solo las encendidas); sin ellas la herramienta no
+# existe y el turno es el de siempre.
+MAX_CONSULTAS_FUENTE = 3
+
+
+def fuentes_del_contexto(context: dict[str, Any] | None) -> list[dict[str, str]]:
+    """`sources` del contexto: `[{id, name, whenToUse, ifNotFound}]`."""
+    crudas = (context or {}).get("sources")
+    if not isinstance(crudas, list):
+        return []
+    out: list[dict[str, str]] = []
+    for f in crudas:
+        if not isinstance(f, dict):
+            continue
+        id_, name = f.get("id"), f.get("name")
+        if not (isinstance(id_, str) and id_ and isinstance(name, str) and name.strip()):
+            continue
+        cuando = f.get("whenToUse")
+        si_no = f.get("ifNotFound")
+        out.append(
+            {
+                "id": id_,
+                "name": name.strip(),
+                "whenToUse": cuando.strip() if isinstance(cuando, str) else "",
+                "ifNotFound": si_no if si_no in ("say", "handoff") else "say",
+            }
+        )
+    return out
+
+
+def schema_consultar_fuente(fuentes: list[dict[str, str]]) -> dict[str, Any]:
+    lista = "\n".join(
+        f"- {f['id']}: {f['name']}" + (f" — {f['whenToUse']}" if f["whenToUse"] else "")
+        for f in fuentes
+    )
+    return {
+        "type": "function",
+        "function": {
+            "name": "consultar_fuente",
+            "description": (
+                "Busca en una fuente de consulta del negocio (su catálogo, lista "
+                "de precios o existencias) y devuelve lo que encontró. Úsala ANTES "
+                "de contestar si el cliente pregunta si tienen algo, su precio o "
+                "sus datos y la fuente lo cubre: lo que no está en la fuente no lo "
+                "afirmes. Fuentes:\n" + lista
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fuente": {
+                        "type": "string",
+                        "enum": [f["id"] for f in fuentes],
+                        "description": "El id de la fuente",
+                    },
+                    "consulta": {
+                        "type": "string",
+                        "description": (
+                            "SOLO el nombre, modelo o código de lo que pide, como "
+                            "aparecería en la fuente: sin «tienen», «precio de» ni "
+                            "saludos. Si la fuente está en otro idioma (p. ej. "
+                            "nombres de juegos en inglés), tradúcelo: «pokemon "
+                            "amarillo» → «pokemon yellow». Respeta los números: "
+                            "«metal slug 6»."
+                        ),
+                    },
+                },
+                "required": ["fuente", "consulta"],
+            },
+        },
+    }
+
+
+def con_consultar_fuente(
+    schemas: list[dict[str, Any]], fuentes: list[dict[str, str]]
+) -> list[dict[str, Any]]:
+    """El catálogo del turno más `consultar_fuente` si el negocio tiene fuentes."""
+    return schemas + [schema_consultar_fuente(fuentes)] if fuentes else schemas
+
+
+# vocerocrm-cloud 248 — Documentos que manda el agente. El CRM pone el tope de
+# verdad (2 por despacho); este evita gastar llamadas que va a rechazar.
+MAX_DOCUMENTOS_POR_TURNO = 2
+
+
+def documentos_del_contexto(context: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """`documents` del contexto: `[{id, name, whenToUse, departures}]`."""
+    crudos = (context or {}).get("documents")
+    if not isinstance(crudos, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for d in crudos:
+        if not isinstance(d, dict):
+            continue
+        id_, name = d.get("id"), d.get("name")
+        if not (isinstance(id_, str) and id_ and isinstance(name, str) and name.strip()):
+            continue
+        cuando = d.get("whenToUse")
+        salidas = d.get("departures")
+        out.append(
+            {
+                "id": id_,
+                "name": name.strip(),
+                "whenToUse": cuando.strip() if isinstance(cuando, str) else "",
+                "departures": [x for x in salidas if isinstance(x, str) and x.strip()][:10]
+                if isinstance(salidas, list)
+                else [],
+            }
+        )
+    return out
+
+
+def schema_enviar_documento(documentos: list[dict[str, Any]]) -> dict[str, Any]:
+    lineas = []
+    for d in documentos:
+        linea = f"- {d['id']}: {d['name']}"
+        if d["whenToUse"]:
+            linea += f" — {d['whenToUse']}"
+        if d["departures"]:
+            linea += f" (salidas: {'; '.join(d['departures'])})"
+        lineas.append(linea)
+    return {
+        "type": "function",
+        "function": {
+            "name": "enviar_documento",
+            "description": (
+                "Le manda al cliente por WhatsApp un PDF del negocio (folleto, "
+                "itinerario, lista de precios). Úsala cuando el cliente pide "
+                "información de algo que un documento cubre, según «cuándo "
+                "mandarlo». Llámala ANTES de escribir tu respuesta: el PDF sale "
+                "primero y tu texto después. Solo si devolvió ok puedes decir en "
+                "tu texto que se lo mandaste, sin pegar enlaces. Documentos:\n"
+                + "\n".join(lineas)
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "documento": {
+                        "type": "string",
+                        "enum": [d["id"] for d in documentos],
+                        "description": "El id del documento",
+                    },
+                    "reenviar": {
+                        "type": "boolean",
+                        "description": (
+                            "true solo si el cliente pide que se lo mandes OTRA "
+                            "vez (no le llegó, lo perdió)"
+                        ),
+                    },
+                },
+                "required": ["documento"],
+            },
+        },
+    }
+
+
+def con_enviar_documento(
+    schemas: list[dict[str, Any]], documentos: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """El catálogo del turno más `enviar_documento` si el negocio tiene documentos."""
+    return schemas + [schema_enviar_documento(documentos)] if documentos else schemas
+
+
+def _sin_acentos(texto: str) -> str:
+    import unicodedata
+
+    return "".join(
+        c for c in unicodedata.normalize("NFD", texto.casefold()) if unicodedata.category(c) != "Mn"
+    )
+
+
+def resolver_profesional(valor: Any, profesionales: list[dict[str, str]]) -> dict[str, str] | None:
+    """El profesional que pidió el modelo, por id o por nombre («Dra. Pérez», «perez»)."""
+    if not isinstance(valor, str) or not valor.strip():
+        return None
+    v = valor.strip()
+    for p in profesionales:
+        if p["id"] == v:
+            return p
+    buscado = _sin_acentos(v).replace(".", "").strip()
+    exactos = [p for p in profesionales if _sin_acentos(p["name"]).replace(".", "").strip() == buscado]
+    if len(exactos) == 1:
+        return exactos[0]
+    parciales = [p for p in profesionales if buscado and buscado in _sin_acentos(p["name"]).replace(".", "")]
+    return parciales[0] if len(parciales) == 1 else None
+
+
 def etapas_siguientes(context: dict[str, Any] | None) -> list[str]:
     """Los nombres de `lead.nextStages` del contexto (038); vacía si no vienen."""
     lead = (context or {}).get("lead") or {}
@@ -382,9 +596,20 @@ RECORDATORIOS_ACEPTADOS = {
 }
 
 AGENDA_V2_SCHEMAS = [
-    {"type": "function", "function": {"name": "list_bookings", "description": "Consulta las citas activas de esta conversación. Muestra sus etiquetas y pide elegir y confirmar antes de mover o cancelar. Nunca inventes una selección.", "parameters": {"type": "object", "properties": {}}}},
-    {"type": "function", "function": {"name": "cancel_session", "description": "Cancela la cita seleccionada SOLO después de confirmación explícita del cliente. Usa el selectionToken devuelto por list_bookings.", "parameters": {"type": "object", "properties": {"selection_token": {"type": "string"}, "confirmation": {"type": "boolean"}}, "required": ["selection_token", "confirmation"]}}},
+    {"type": "function", "function": {"name": "list_bookings", "description": "Consulta las citas activas de esta conversación. Solo hace falta si el cliente tiene VARIAS: con una sola, cancel_session y reschedule_session la toman solas. Nunca inventes una selección.", "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {"name": "cancel_session", "description": "Cancela la cita del cliente cuando pide cancelarla y te CONFIRMA que sí (confirmation=true). Si tiene una sola cita no necesitas selection_token; si tiene varias, usa el de list_bookings de la que eligió.", "parameters": {"type": "object", "properties": {"selection_token": {"type": "string", "description": "Solo si tiene varias citas: el de list_bookings de la que eligió"}, "confirmation": {"type": "boolean", "description": "true solo si el cliente confirmó que quiere cancelar"}}, "required": ["confirmation"]}}},
 ]
+
+# CTI 27-nov: «quiero mover mi cita» acabó en una cita NUEVA. Reservar con una
+# cita ya por delante la MUEVE; solo con este campo se crea otra de más.
+CITA_ADICIONAL = {
+    "type": "boolean",
+    "description": (
+        "true SOLO si el cliente pidió OTRA cita además de la que ya tiene "
+        "(p. ej. para otra persona). Si quiere cambiar o mover su cita, NO: "
+        "usa reschedule_session."
+    ),
+}
 
 # Herramientas que solo tienen sentido si el CRM agenda.
 AGENDA_TOOLS = frozenset({"propose_slots", "book_session", "reschedule_session"})
@@ -436,10 +661,12 @@ def tool_schemas(agenda_enabled: bool = True, agenda_v2: bool = False, coordinat
                     params = tool["function"]["parameters"]
                     params["properties"]["recordatorios_aceptados"] = dict(RECORDATORIOS_ACEPTADOS)
                     params["required"].append("recordatorios_aceptados")
+                    params["properties"]["cita_adicional"] = dict(CITA_ADICIONAL)
                 if tool["function"]["name"] == "reschedule_session":
                     params = tool["function"]["parameters"]
-                    params["properties"]["selection_token"] = {"type": "string", "description": "Token de list_bookings de la cita elegida y confirmada por el cliente"}
-                    params["required"].append("selection_token")
+                    # Opcional: con UNA cita se toma sola. Obligatorio, el
+                    # modelo se saltaba list_bookings y reservaba otra (CTI).
+                    params["properties"]["selection_token"] = {"type": "string", "description": "Solo si el cliente tiene VARIAS citas: el token de list_bookings de la que eligió. Con una sola, omítelo"}
             return schemas + AGENDA_V2_SCHEMAS + ([{"type": "function", "function": {"name": "coordination_consent", "description": "Registra consentimiento EXPLÍCITO para un único recordatorio de coordinación tras 24 horas sin reservar. Nunca deduzcas consentimiento por pedir una cita. consent=false si rechaza seguimiento. Solo tras ofrecer horarios.", "parameters": {"type": "object", "properties": {"consent": {"type": "boolean"}}, "required": ["consent"]}}}] if coordination else [])
         return TOOL_SCHEMAS
     return [
@@ -493,7 +720,13 @@ def _label_of(raw: dict[str, Any], start: datetime) -> str:
     day_label = str(raw.get("dayLabel") or "").strip()
     time = str(raw.get("time") or "").strip()
     if day_label and time:
-        return f"{day_label}, {time}"
+        # vocero-cloud 233: con varios profesionales, el horario dice con
+        # quién es. Sin esto el lead acepta «el martes a las 10» sin saber
+        # con quién, y se presenta a otra consulta.
+        agenda = raw.get("agenda")
+        nombre = agenda.get("name") if isinstance(agenda, dict) else None
+        con = f" con {nombre.strip()}" if isinstance(nombre, str) and nombre.strip() else ""
+        return f"{day_label}, {time}{con}"
     return str(raw.get("label") or _iso_z(start))
 
 
@@ -592,6 +825,9 @@ class ToolRuntime:
         etapas: list[str] | None = None,
         lead_reciente: str | None = None,
         nea_ultimo: str = "",
+        profesionales: list[dict[str, str]] | None = None,
+        fuentes: list[dict[str, str]] | None = None,
+        documentos: list[dict[str, Any]] | None = None,
     ) -> None:
         self._ctx = ctx
         # Lo que dijo el LEAD en lo reciente, sin lo que dijo Nea: para saber
@@ -600,6 +836,19 @@ class ToolRuntime:
         # Lo último que dijo Nea (para saber si la factura fue su única pregunta).
         self._nea_ultimo = nea_ultimo
         self._busco_en_la_tienda = False
+        # vocerocrm-cloud 248 — qué PDFs puede mandar (`documents` del contexto).
+        self.documentos: list[dict[str, Any]] = list(documentos or [])
+        self.documentos_enviados: list[str] = []
+        # vocerocrm-cloud 243 — dónde puede buscar (`sources` del contexto).
+        self.fuentes: list[dict[str, str]] = list(fuentes or [])
+        self.consultas_fuente = 0
+        # Una consulta sin resultado con «si no encuentra: pasar al equipo»
+        # (o una fuente que no respondió) deja aquí el traspaso pendiente;
+        # otra consulta que sí encuentra lo quita. turn.py lo vuelve handoff
+        # si el modelo no lo hizo: esa regla es del dueño, no del modelo.
+        self.fuente_pide_equipo: str | None = None
+        # vocero-cloud 233 — con quién se puede agendar (`booking.agendas`).
+        self.profesionales: list[dict[str, str]] = list(profesionales or [])
         # 038 — A qué etapas puede mover al lead (`lead.nextStages`).
         self.etapas: list[str] = list(etapas or [])
         # Lo último que se dijo en la conversación (app/dias.py). None ⇒ no
@@ -629,9 +878,7 @@ class ToolRuntime:
             if name == "list_bookings" and getattr(self._ctx.crm, "supports_agenda_v2", False):
                 return {"ok": True, "bookings": await self._ctx.crm.list_bookings(self._crm_conv_id)}
             if name == "cancel_session" and getattr(self._ctx.crm, "supports_agenda_v2", False):
-                if args.get("confirmation") is not True or not args.get("selection_token"):
-                    return {"ok": False, "error": "confirmation_required"}
-                return await self._ctx.crm.cancel_booking(self._crm_conv_id, str(args["selection_token"]), True)
+                return await self._cancel_session(args)
             if name == "update_ficha":
                 return await self._update_ficha(args)
             if name == "move_stage":
@@ -662,6 +909,10 @@ class ToolRuntime:
                 return await self._cotizar(args)
             if name == "handoff":
                 return self._handoff(args)
+            if name == "consultar_fuente" and self.fuentes:
+                return await self._consultar_fuente(args)
+            if name == "enviar_documento" and self.documentos:
+                return await self._enviar_documento(args)
             logger.warning("tools: herramienta desconocida %r", name)
             return {"ok": False, "error": f"herramienta desconocida: {name}"}
         except CrmError as exc:
@@ -704,6 +955,14 @@ class ToolRuntime:
                 "error": "fecha_invalida",
                 "detalle": "fecha va como AAAA-MM-DD (p. ej. 2026-09-17); vuelve a llamar",
             }
+        profesional = resolver_profesional(args.get("profesional"), self.profesionales)
+        if args.get("profesional") and self.profesionales and profesional is None:
+            return {
+                "ok": False,
+                "error": "profesional_desconocido",
+                "detalle": "usa el nombre o el id de uno de estos, o llama sin profesional para ver a todos",
+                "profesionales": [{"id": p["id"], "nombre": p["name"]} for p in self.profesionales],
+            }
         fecha_ignorada: str | None = None
         if (
             fecha
@@ -726,6 +985,7 @@ class ToolRuntime:
                 limit=MAX_OFFERED,
                 per_day=OFFER_PER_DAY,
                 days=OFFER_DAYS,
+                **({"agenda_id": profesional["id"]} if profesional else {}),
             )
         except AgendaUnavailable:
             return self._sin_agenda()
@@ -993,6 +1253,61 @@ class ToolRuntime:
             "slots": _slots_for_llm(fresh),
         }
 
+    async def _elegir_cita(
+        self, token: Any, citas: list[dict[str, Any]] | None = None
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """El `selectionToken` de la cita a mover o cancelar (agenda v2).
+
+        Con el que mandó el modelo, ese. Sin él, si el cliente tiene UNA sola
+        cita por delante, la suya: pedirle al modelo que primero llame
+        list_bookings y luego copie un token es justo el paso que se saltaba
+        (CTI 27-nov: en vez de mover, reservó otra). Con varias, se le
+        devuelven para que pregunte cuál.
+        """
+        if token:
+            return str(token), None
+        if citas is None:
+            citas = await self._ctx.crm.list_bookings(self._crm_conv_id)
+        if len(citas) == 1 and citas[0].get("selectionToken"):
+            return str(citas[0]["selectionToken"]), None
+        if not citas:
+            return None, {"ok": False, "error": "sin_cita", "detalle": "el cliente no tiene ninguna cita por delante"}
+        return None, {
+            "ok": False,
+            "error": "varias_citas",
+            "detalle": "tiene varias citas: pregúntale cuál, nombrando día y hora, y vuelve a llamar con su selection_token",
+            "citas": [
+                {"selection_token": c.get("selectionToken"), "label": c.get("label") or c.get("startUtc")}
+                for c in citas
+            ],
+        }
+
+    async def _cancel_session(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("confirmation") is not True:
+            return {
+                "ok": False,
+                "error": "confirmation_required",
+                "detalle": "pregúntale si confirma que quiere cancelar, nombrando día y hora; llama de nuevo con confirmation=true cuando diga que sí",
+            }
+        token, error = await self._elegir_cita(args.get("selection_token"))
+        if error is not None or token is None:
+            return error or {"ok": False, "error": "sin_cita"}
+        try:
+            await self._ctx.crm.cancel_booking(self._crm_conv_id, token, True)
+        except CrmConflict as exc:
+            if exc.code in ("selection_expired", "stale_booking", "no_booking"):
+                return {
+                    "ok": False,
+                    "error": exc.code,
+                    "detalle": "la cita cambió; vuelve a llamar cancel_session (sin selection_token si tiene una sola)",
+                }
+            raise
+        return {
+            "ok": True,
+            "cancelada": True,
+            "instrucciones": "dile que su cita quedó cancelada y ofrécele agendar otra cuando quiera",
+        }
+
     async def _book_session(self, args: dict[str, Any]) -> dict[str, Any]:
         chosen, error = await self._resolve_offered(args, "book_session")
         if error is not None or chosen is None:
@@ -1000,9 +1315,18 @@ class ToolRuntime:
         try:
             consent = args.get("recordatorios_aceptados") is True
             if getattr(self._ctx.crm, "supports_agenda_v2", False):
-                result = await self._ctx.crm.create_booking(
-                    self._crm_conv_id, _iso_z(chosen.start_utc), reminder_consent=consent
-                )
+                adicional = args.get("cita_adicional") is True
+                try:
+                    result = await self._ctx.crm.create_booking(
+                        self._crm_conv_id,
+                        _iso_z(chosen.start_utc),
+                        reminder_consent=consent,
+                        **({"additional": True} if adicional else {}),
+                    )
+                except CrmConflict as exc:
+                    if exc.code != "ya_tiene_cita":
+                        raise
+                    return await self._mover_en_vez_de_reservar(chosen, exc.payload)
             else:
                 result = await self._ctx.crm.create_booking(
                     self._crm_conv_id, _iso_z(chosen.start_utc)
@@ -1086,15 +1410,74 @@ class ToolRuntime:
             parts.append("También quedaron activados los recordatorios que autorizaste.")
         return "\n\n".join(parts)
 
+    async def _mover_en_vez_de_reservar(
+        self, chosen: OfferedSlot, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        """`book_session` sobre una cita viva: casi siempre es «muévela».
+
+        El CRM no la duplica (409 `ya_tiene_cita`, con las citas y su token).
+        Con UNA, se mueve ahí mismo al horario elegido y el modelo confirma
+        «quedó movida»: el cliente lo lee y, si de verdad quería otra cita
+        además, lo dice. Con varias, se le pregunta cuál.
+        """
+        citas = [c for c in (payload.get("bookings") or []) if isinstance(c, dict)]
+        token, eleccion = await self._elegir_cita(None, citas)
+        if eleccion is not None or token is None:
+            return {
+                **(eleccion or {"ok": False}),
+                "error": "ya_tiene_cita",
+                "detalle": (
+                    "el cliente YA tiene citas: si quiere MOVER una, pregúntale "
+                    "cuál y usa reschedule_session con su selection_token; si "
+                    "de verdad pidió una cita ADICIONAL, vuelve a llamar "
+                    "book_session con cita_adicional=true"
+                ),
+            }
+        logger.info("tools: book_session con cita viva — se mueve en vez de duplicar")
+        try:
+            result = await self._ctx.crm.reschedule_booking(
+                self._crm_conv_id, _iso_z(chosen.start_utc), selection_token=token
+            )
+        except SlotTaken as exc:
+            fresh = _slots_from_payload(self._conv.id, exc.slots)
+            await self._ctx.store.replace_offered_slots(self._conv.id, fresh)
+            return {
+                "ok": False,
+                "error": "slot_taken",
+                "detalle": "ese horario se acaba de ocupar; discúlpate breve y ofrece estas alternativas",
+                "slots": _slots_for_llm(fresh),
+            }
+        except SlotNotOffered as exc:
+            return await self._resync_offer(exc, "reschedule_session")
+        await self._ctx.store.clear_offered_slots(self._conv.id)
+        self.booked = True
+        anterior = citas[0].get("label") or citas[0].get("startUtc")
+        return {
+            "ok": True,
+            "movida": True,
+            "antes": anterior,
+            "label": chosen.label or result.get("label"),
+            "meeting_url": _meeting(result)[0],
+            "enlace_pendiente": _meeting(result)[1],
+            "instrucciones": (
+                "ya tenía una cita, así que NO se creó otra: se MOVIÓ. Dile que "
+                "su cita de «antes» quedó movida al día COMPLETO y la hora de "
+                "label. Si en realidad quería una cita adicional, que te lo diga"
+            ),
+        }
+
     async def _reschedule_session(self, args: dict[str, Any]) -> dict[str, Any]:
         chosen, error = await self._resolve_offered(args, "reschedule_session")
         if error is not None or chosen is None:
             return error or {"ok": False, "error": "slot_no_ofrecido"}
         try:
             if getattr(self._ctx.crm, "supports_agenda_v2", False):
-                if not args.get("selection_token"):
-                    return {"ok": False, "error": "selection_required", "detalle": "consulta list_bookings y pide elegir la cita antes de mover"}
-                result = await self._ctx.crm.reschedule_booking(self._crm_conv_id, _iso_z(chosen.start_utc), selection_token=str(args["selection_token"]))
+                token, eleccion = await self._elegir_cita(args.get("selection_token"))
+                if eleccion is not None or token is None:
+                    if (eleccion or {}).get("error") == "sin_cita":
+                        return {"ok": False, "error": "sin_cita", "detalle": "el lead no tiene cita por delante; usa book_session"}
+                    return eleccion or {"ok": False, "error": "sin_cita"}
+                result = await self._ctx.crm.reschedule_booking(self._crm_conv_id, _iso_z(chosen.start_utc), selection_token=token)
             else:
                 result = await self._ctx.crm.reschedule_booking(self._crm_conv_id, _iso_z(chosen.start_utc))
         except SlotTaken as exc:
@@ -1261,6 +1644,132 @@ class ToolRuntime:
                 "No menciones enlaces, totales ni cómo funciona por dentro. Si algo va sobre pedido "
                 "o a cotizar aparte, dilo en una línea con esas palabras."
             ),
+        }
+
+    async def _consultar_fuente(self, args: dict[str, Any]) -> dict[str, Any]:
+        """vocerocrm-cloud 243 — `POST /api/brains/fuentes/buscar`.
+
+        El resultado va con una indicación corta de qué hacer, porque lo que
+        se le pide al modelo depende de la regla del dueño (`ifNotFound`).
+        Si la fuente no responde, el modelo NO puede decir que algo no
+        existe: no lo consultó.
+        """
+        fuente = next((f for f in self.fuentes if f["id"] == args.get("fuente")), None)
+        if fuente is None:
+            return {
+                "ok": False,
+                "error": "fuente_desconocida",
+                "fuentes": [f["id"] for f in self.fuentes],
+            }
+        consulta = str(args.get("consulta") or "").strip()[:200]
+        if not consulta:
+            return {"ok": False, "error": "consulta_vacia", "detalle": "manda el nombre de lo que pide el cliente"}
+        if self.consultas_fuente >= MAX_CONSULTAS_FUENTE:
+            return {
+                "ok": False,
+                "error": "limite_de_consultas",
+                "detalle": "ya buscaste varias veces en este turno: contesta con lo que encontraste o pasa al equipo",
+            }
+        self.consultas_fuente += 1
+        buscar = getattr(self._ctx.crm, "buscar_en_fuente", None)
+        try:
+            if buscar is None:
+                raise CrmError("este CRM no tiene fuentes")
+            r = await buscar(self._crm_conv_id, fuente["id"], consulta)
+        except CrmError as exc:
+            logger.warning("consultar_fuente %s: la fuente no respondió: %s", fuente["id"], exc)
+            self.fuente_pide_equipo = "modelo"
+            return {
+                "ok": False,
+                "error": "fuente_no_disponible",
+                "detalle": (
+                    "la fuente no respondió. NO digas que lo tienen ni que no lo "
+                    "tienen: dile al cliente con naturalidad que lo confirmas con "
+                    "el equipo y llama handoff."
+                ),
+            }
+        if not isinstance(r, dict):
+            r = {}
+        encontrados = r.get("found")
+        if isinstance(encontrados, list) and encontrados:
+            self.fuente_pide_equipo = None
+            r["indicacion"] = "contesta con estos datos y nada más; no agregues lo que no viene aquí"
+        elif fuente["ifNotFound"] == "handoff":
+            self.fuente_pide_equipo = "modelo"
+            r["indicacion"] = (
+                "no apareció en la fuente. Dile al cliente que no lo encontraste "
+                "en el catálogo y que lo confirmas con el equipo, y llama handoff. "
+                "NO digas que no lo tienen ni que no existe: lo decide el equipo."
+            )
+        else:
+            r["indicacion"] = (
+                "no está en la fuente: dile al cliente que no lo tienen, sin "
+                "«probablemente». Si hay `similar`, puedes ofrecerlos como "
+                "alternativa, aclarando que no son lo que pidió. Si crees que lo "
+                "escribió distinto, puedes buscar una variante una vez más."
+            )
+        return r
+
+    async def _enviar_documento(self, args: dict[str, Any]) -> dict[str, Any]:
+        """vocerocrm-cloud 248 — `POST /api/brains/documentos/enviar`.
+
+        El CRM manda el PDF por el canal de la conversación ANTES de que salga
+        el texto del turno. Lo que vuelve le dice al modelo si puede decir
+        «te lo mandé»: si no salió, no puede.
+        """
+        doc = next((d for d in self.documentos if d["id"] == args.get("documento")), None)
+        if doc is None:
+            return {
+                "ok": False,
+                "error": "documento_desconocido",
+                "documentos": [d["id"] for d in self.documentos],
+            }
+        if doc["id"] in self.documentos_enviados:
+            return {"ok": True, "nota": "ya lo mandaste en este turno; no lo repitas"}
+        if len(self.documentos_enviados) >= MAX_DOCUMENTOS_POR_TURNO:
+            return {
+                "ok": False,
+                "error": "limite_de_documentos",
+                "detalle": "ya mandaste dos documentos; contesta con lo que hay",
+            }
+        enviar = getattr(self._ctx.crm, "enviar_documento", None)
+        if enviar is None:
+            return {
+                "ok": False,
+                "error": "sin_documentos",
+                "detalle": "no puedes mandar archivos aquí; NO digas que lo mandaste",
+            }
+        try:
+            await enviar(self._crm_conv_id, doc["id"], reenviar=args.get("reenviar") is True)
+        except CrmConflict as exc:
+            if exc.code == "ya_enviado":
+                return {
+                    "ok": False,
+                    "error": "ya_enviado",
+                    "detalle": (
+                        "ese documento ya le llegó hace poco: no lo mandes otra vez; "
+                        "dile que lo tiene arriba en el chat. Solo si el cliente pide "
+                        "que se lo reenvíes, vuelve a llamar con reenviar=true"
+                    ),
+                }
+            logger.warning("enviar_documento %s: el CRM no lo mandó (%s)", doc["id"], exc.code)
+            return {
+                "ok": False,
+                "error": exc.code or "no_enviado",
+                "detalle": "no salió el documento: NO digas que lo mandaste; contesta con texto",
+            }
+        except CrmError as exc:
+            logger.warning("enviar_documento %s: falló contra el CRM: %s", doc["id"], exc)
+            return {
+                "ok": False,
+                "error": "no_enviado",
+                "detalle": "no salió el documento: NO digas que lo mandaste; contesta con texto",
+            }
+        self.documentos_enviados.append(doc["id"])
+        return {
+            "ok": True,
+            "enviado": doc["name"],
+            "nota": "ya le llegó el PDF; en tu mensaje preséntalo en una frase, sin enlaces",
         }
 
     def _handoff(self, args: dict[str, Any]) -> dict[str, Any]:

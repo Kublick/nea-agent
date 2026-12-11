@@ -22,6 +22,22 @@ from openai import AsyncOpenAI
 
 logger = logging.getLogger("nea.llm")
 
+# Ningun proveedor que entrene con lo que hablan los leads.
+#
+# `data_collection: "deny"` le dice a OpenRouter que no enrute a endpoints que
+# se queden con los datos. Va en CADA llamada -- tambien en la que transcribe
+# la nota de voz, que es la voz de una persona.
+#
+# NO es uno de los ajustes de velocidad de abajo: esos se apagan solos si el
+# proveedor se queja, y este no puede. Si un proveedor lo rechazara, la llamada
+# falla y el turno degrada en silencio, que es lo correcto: reintentar sin el
+# candado seria mandar la conversacion justo a donde dijimos que no la
+# mandabamos.
+#
+# El equipo de seguridad de Google pidio por escrito (14 sept 2026, expediente
+# de la app OAuth) los flags que impiden el entrenamiento. Esto es ese flag.
+SIN_ENTRENAMIENTO: dict[str, Any] = {"data_collection": "deny"}
+
 
 class LlmExhausted(Exception):
     """El LLM falló todos los reintentos — el turno debe degradar en silencio."""
@@ -51,6 +67,8 @@ class Llm(Protocol):
         self, data: bytes, mime: str, filename: str = "audio.ogg"
     ) -> str: ...
 
+    async def leer_imagen(self, data_uri: str) -> str: ...
+
 
 # Los proveedores compatibles piden el formato aparte del binario. WhatsApp
 # manda notas de voz en OGG/Opus; el resto se deduce del mime y, si no se
@@ -74,6 +92,18 @@ _FORMATOS = {
 def _formato_de_audio(mime: str) -> str:
     return _FORMATOS.get((mime or "").split(";")[0].strip().lower(), "ogg")
 
+
+# Lo que se le pide al modelo que lee una imagen del lead. Primero la letra,
+# literal: es lo que se pierde (precios, folios, fechas, nombres, montos).
+INSTRUCCION_LEER_IMAGEN = (
+    "Un cliente mandó esta imagen por WhatsApp a un negocio. Contesta en"
+    " español con exactamente dos líneas:\n"
+    "Texto: todo el texto que se lea en la imagen, literal y completo"
+    " (precios, montos, fechas, nombres, números, direcciones, folios),"
+    " separando renglones con ' / '. Si no hay texto, escribe (ninguno).\n"
+    "Muestra: en una o dos frases, qué se ve.\n"
+    "No le contestes al cliente, no opines y no inventes lo que no se lea."
+)
 
 # Segundos por intento, el default de LLM_TIMEOUT_SECONDS (ver config.py).
 DEFAULT_TIMEOUT = 45.0
@@ -191,6 +221,7 @@ class OpenAiLlm:
             try:
                 resp = await self._client.chat.completions.create(
                     model=self._transcribe_model,
+                    extra_body={"provider": dict(SIN_ENTRENAMIENTO)},
                     messages=[
                         {
                             "role": "user",
@@ -229,24 +260,80 @@ class OpenAiLlm:
                 await asyncio.sleep(1.0)
         raise LlmExhausted(str(last_error))
 
+    def _modelo_que_lee(self) -> str:
+        """El modelo que lee una imagen: el que oye si hay uno, si no el que conversa.
+
+        En cloud el que oye es un Gemini, que también ve y lee texto mejor que
+        el que conversa. `whisper-1` solo oye: con él se lee con el de siempre.
+        """
+        t = self._transcribe_model
+        if t and t != "whisper-1":
+            return t
+        return self._model
+
+    async def leer_imagen(self, data_uri: str) -> str:
+        """Imagen → el texto que trae, literal, y qué muestra. Vacío o fallo → LlmExhausted.
+
+        El turno ve la imagen solo una vez: el historial guarda texto. Sin
+        esto, desde el mensaje siguiente Nea ya no sabía qué decía la imagen
+        (un precio, un comprobante, una captura del catálogo) y además el
+        modelo que conversa a veces se salta la letra chica aunque la vea.
+        """
+        modelo = self._modelo_que_lee()
+        last_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                resp = await self._client.chat.completions.create(
+                    model=modelo,
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": INSTRUCCION_LEER_IMAGEN},
+                                {"type": "image_url", "image_url": {"url": data_uri}},
+                            ],
+                        }
+                    ],
+                )
+                text = (resp.choices[0].message.content or "").strip()
+                if text:
+                    return text
+                last_error = ValueError("lectura vacía")
+                logger.warning("leer_imagen: vacío, intento %d", attempt + 1)
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "leer_imagen con %s: fallo en intento %d: %s",
+                    modelo,
+                    attempt + 1,
+                    exc,
+                )
+            if attempt == 0:
+                await asyncio.sleep(1.0)
+        raise LlmExhausted(str(last_error))
+
     def _extras(self) -> dict[str, Any]:
         """Los ajustes que no son del contrato de OpenAI.
 
         Van por `extra_body` a proposito: OpenRouter los entiende y un
         proveedor que no, los ignora en vez de fallar.
 
+        `provider.data_collection` NO es uno de estos ajustes aunque viaje en
+        el mismo sitio: sigue puesto aunque `_extras_ok` este apagado. Ver
+        `SIN_ENTRENAMIENTO`.
+
         OJO con `reasoning: {"exclude": true}`: parece lo mismo que "minimal"
         y no lo es. Oculta el razonamiento de la respuesta pero el modelo lo
         SIGUE generando - medido en huaraches el 8-sep: 650 tokens y 19.7 s de
         mediana contra 67 y 7.7 s con "minimal". Que nadie lo "mejore".
         """
+        extra: dict[str, Any] = {"provider": dict(SIN_ENTRENAMIENTO)}
         if not self._extras_ok:
-            return {}
-        extra: dict[str, Any] = {}
+            return extra
         if self._reasoning_effort:
             extra["reasoning"] = {"effort": self._reasoning_effort}
         if self._provider_sort:
-            extra["provider"] = {"sort": self._provider_sort}
+            extra["provider"]["sort"] = self._provider_sort
         return extra
 
     def _quiza_por_los_extras(self, exc: Exception) -> None:
@@ -441,3 +528,6 @@ class LlmPorElCrm:
         self, data: bytes, mime: str, filename: str = "audio.ogg"
     ) -> str:
         return await (await self.cliente()).transcribe(data, mime, filename)
+
+    async def leer_imagen(self, data_uri: str) -> str:
+        return await (await self.cliente()).leer_imagen(data_uri)

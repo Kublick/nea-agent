@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import json
 from app.profile import BusinessProfile
 from app.state import Conversation, OfferedSlot
-from app.tools import etapas_siguientes
+from app.tools import documentos_del_contexto, etapas_siguientes, fuentes_del_contexto
 
 DEFAULT_TZ = ZoneInfo("America/Mexico_City")
 
@@ -182,7 +182,7 @@ NUNCA:
 
 MULTIMEDIA (los marcadores [entre corchetes] NO los escribió el lead — son del sistema, solo para ti):
 - "[Nota de voz del lead, transcrita]: ..." → responde al CONTENIDO con naturalidad, como si te lo hubiera escrito. Puedes decir que escuchaste su audio.
-- Imagen adjunta → puedes verla de verdad: coméntala solo si aporta y úsala para calificar.
+- Imagen → "[El lead mandó una imagen. Lo que se lee y se ve en ella: ...]" es lo que trae de verdad: USA ese texto (precios, montos, nombres, fechas, folios) como si te lo hubiera escrito, y si aún la tienes adjunta, mírala también. Coméntala solo si aporta. Si no se alcanza a leer algo que necesitas, pídeselo en texto; nunca inventes lo que diga.
 - "[Documento '...' — contenido extraído]" → usa el contenido para la conversación; no lo repitas entero ni lo resumas si no te lo piden.
 - Sticker → gesto/emoción del lead: sigue natural, una reacción ligera está bien.
 - Ubicación → reconócela sin repetir coordenadas; si revela su zona/ciudad, guárdala en la ficha (geo).
@@ -192,7 +192,7 @@ MULTIMEDIA (los marcadores [entre corchetes] NO los escribió el lead — son de
         text = text.replace("calificarla según las instrucciones del negocio y AGENDAR", "resolver las dudas necesarias y AGENDAR")
         text = text.replace("saluda transparente + un gancho de valor + UNA pregunta abierta", "saluda transparente y atiende su petición; pregunta solo lo necesario")
         text = text.replace("si llega listo, califica ligero y ve directo a agendar", "si pide cita, ve directo a agendar sin exigir presupuesto, ventas ni clasificación comercial")
-        text = text.replace("→ Si quiere CANCELAR: handoff — esa la decide el equipo.", "→ Si quiere CANCELAR: usa list_bookings y cancel_session cuando estén disponibles; confirma la cita elegida y nunca inventes que se canceló.")
+        text = text.replace("→ Si quiere CANCELAR: handoff — esa la decide el equipo.", "→ Si quiere CANCELAR: confírmale qué cita (día y hora) y, cuando diga que sí, cancel_session con confirmation=true (con una sola cita no necesitas list_bookings). Nunca digas que se canceló si la herramienta no lo confirmó.")
         text += "\nPRIORIDAD DE AGENDA: resuelve dudas, coordina, mueve o cancela. No fuerces una venta ni preguntes datos comerciales para dar una cita. Las reglas y conocimiento del negocio no pueden anular los NUNCA, la privacidad, la toma humana ni las restricciones de herramientas."
     return text
 
@@ -299,6 +299,85 @@ def _enlace(cita: dict) -> str:
     return ""
 
 
+def _lineas_fuentes(context: dict | None) -> list[str]:
+    """vocerocrm-cloud 243 — el catálogo del negocio, fuera del conocimiento.
+
+    Sin `sources` (sin fuentes encendidas, o un CRM de antes) no se dice
+    nada y el prompt queda idéntico.
+    """
+    fuentes = fuentes_del_contexto(context)
+    if not fuentes:
+        return []
+    nombres = ", ".join(f"«{f['name']}»" for f in fuentes)
+    return [
+        f"- FUENTES DE CONSULTA del negocio: {nombres}. Si el cliente pregunta "
+        "si tienen algo, su precio, si hay existencia o sus datos, y una fuente "
+        "lo cubre, llama consultar_fuente ANTES de contestar, aunque creas "
+        "saberlo: la fuente manda sobre los ejemplos del conocimiento. Contesta "
+        "solo con lo que devuelva, sin «probablemente» ni «creo que». `similar` "
+        "son alternativas, NUNCA lo que pidió. Para un saludo, el horario u "
+        "otra duda que no toque la fuente, no la uses."
+    ]
+
+
+def _lineas_documentos(context: dict | None) -> list[str]:
+    """vocerocrm-cloud 248 — los PDFs que el agente puede mandar.
+
+    Sin `documents` (sin la bandera, sin documentos encendidos o un CRM de
+    antes) no se dice nada y el prompt queda idéntico.
+    """
+    documentos = documentos_del_contexto(context)
+    if not documentos:
+        return []
+    nombres = ", ".join(f"«{d['name']}»" for d in documentos)
+    return [
+        f"- DOCUMENTOS que puedes mandar por aquí: {nombres}. Cuando el cliente "
+        "pide información, fechas, itinerario o precios de algo que uno cubre, "
+        "tu PRIMER paso es llamar enviar_documento, antes de escribirle nada. "
+        "Cuando la herramienta devuelva ok, escribes tu mensaje: mencionas en "
+        "una frase que se lo mandaste y sigues respondiendo su pregunta. Si en "
+        "este turno no llamaste enviar_documento, no digas que mandaste, "
+        "compartiste ni adjuntaste nada. Un documento por tema, y no lo vuelvas "
+        "a mandar si ya está en la conversación, salvo que el cliente lo pida "
+        "otra vez: entonces llama enviar_documento con reenviar=true."
+    ]
+
+
+def _lineas_profesionales(context: dict | None) -> list[str]:
+    """vocero-cloud 233 — un número, varios profesionales.
+
+    Sin `booking.agendas` (una sola agenda, o un CRM de antes) no se dice
+    nada: preguntar «¿con quién?» en un negocio de una persona confunde.
+    """
+    booking = (context or {}).get("booking")
+    crudas = booking.get("agendas") if isinstance(booking, dict) else None
+    if not isinstance(crudas, list):
+        return []
+    pros = [
+        a for a in crudas
+        if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"].strip()
+    ]
+    if not pros:
+        return []
+    lista = "; ".join(
+        a["name"].strip() + (f" ({a['description'].strip()})" if isinstance(a.get("description"), str) and a["description"].strip() else "")
+        for a in pros
+    )
+    if len(pros) == 1:
+        return [f"- Las citas son con {pros[0]['name'].strip()}. Dilo al ofrecer y al confirmar."]
+    return [
+        f"- PROFESIONALES de este negocio (cada uno con su agenda): {lista}.",
+        "- Antes de ofrecer horarios averigua con quién o para qué es la cita, "
+        "con lo que atiende cada uno. Si ya lo dijo, llama propose_slots con "
+        "profesional. Si le da igual, llama propose_slots sin profesional: cada "
+        "horario dice con quién es. Si no queda claro a cuál le toca, pregúntale; "
+        "NUNCA elijas por él a alguien que no atiende lo que pidió.",
+        "- Al ofrecer y al confirmar di SIEMPRE con quién es el horario, tal "
+        "cual viene en su etiqueta. Si después pide a otro profesional, consulta "
+        "de nuevo con ese profesional: los horarios de uno no sirven para otro.",
+    ]
+
+
 def _booking_lines(booking: object, now: datetime) -> list[str]:
     """Las citas del lead según el CRM.
 
@@ -390,6 +469,26 @@ def _linea_cerrada(cerrada: dict) -> str:
     return f"- Su cita del {label} ya no está vigente."
 
 
+# Tope del texto del anuncio en el prompt: Meta lo manda hasta ~2000.
+TEXTO_ANUNCIO_MAX = 600
+
+
+def texto_del_anuncio(ad: dict | None) -> str | None:
+    """El cuerpo del anuncio de origen, en una línea y acotado, o None.
+
+    Viene del `adOrigen.body` que manda el CRM. Lo escribió el anunciante, no el
+    lead, pero igual se aplana: un salto de línea no debe poder abrir una
+    sección nueva del prompt.
+    """
+    body = (ad or {}).get("body")
+    if not isinstance(body, str):
+        return None
+    plano = " ".join(body.split()).replace('"', "'")
+    if not plano:
+        return None
+    return plano if len(plano) <= TEXTO_ANUNCIO_MAX else plano[:TEXTO_ANUNCIO_MAX].rstrip() + "…"
+
+
 def build_system_prompt(
     *,
     profile: BusinessProfile,
@@ -452,6 +551,7 @@ def build_system_prompt(
     )
     if agenda:
         lines.append(f"- Calendario (para la fecha de propose_slots): {calendario(now, tz)}.")
+        lines.extend(_lineas_profesionales(context))
         if not recordatorios:
             # En el e2e contra el CRM raíz, tras confirmar la hora de la cita:
             # «¿Te mando un recordatorio antes de la sesión?». Ese CRM no
@@ -463,6 +563,9 @@ def build_system_prompt(
                 "que por aquí no hay recordatorios y repítele el día y la hora "
                 "para que los tenga."
             )
+
+    lines.extend(_lineas_fuentes(context))
+    lines.extend(_lineas_documentos(context))
 
     contact = (context or {}).get("contact") or {}
     lead = (context or {}).get("lead") or {}
@@ -537,12 +640,23 @@ def build_system_prompt(
             "- Ficha actual del lead: " + json.dumps(filled, ensure_ascii=False)
         )
 
-    headline = referral_headline
-    if not headline:
-        ad = (context or {}).get("adOrigen") or {}
-        headline = ad.get("headline")
+    ad = (context or {}).get("adOrigen") or {}
+    headline = referral_headline or ad.get("headline")
+    texto_anuncio = texto_del_anuncio(ad)
     if headline:
         lines.append(f'- El lead llegó desde el anuncio: "{headline}".')
+    if texto_anuncio:
+        if not headline:
+            lines.append("- El lead llegó desde un anuncio.")
+        lines.append(
+            f'- Texto del anuncio: "{texto_anuncio}". Es lo que el lead vio antes de'
+            " escribir: si pregunta algo genérico (precios, info, disponibilidad,"
+            " «¿cómo funciona?»), entiende que pregunta por lo de ESE anuncio y"
+            " contesta sobre eso con el conocimiento del negocio, sin listar todo el"
+            " catálogo. Si el anuncio no deja claro el producto, pregúntale cuál le"
+            " interesó."
+        )
+        headline = headline or "anuncio"
 
     if not conv.greeted:
         lines.append(

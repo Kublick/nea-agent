@@ -19,9 +19,20 @@ from zoneinfo import ZoneInfo
 from app import media
 from app.agenda import agenda_vigente
 from app.config import canonical_identity
+from app.cierres import todo_es_cierre
 from app.crm import CrmConflict, CrmError, CrmUnreachable
+from app.crm_brains import DESPACHO_SUPERADO
 from app.formato import a_whatsapp
 from app.hostility import ALERT as HOSTILITY_ALERT, hostile_streak
+from app.candados import (
+    MANIPULACION_ALERT,
+    afirma_agendado,
+    afirma_documento_enviado,
+    enlaces_ajenos,
+    intenta_manipular,
+    promete_traspaso,
+    quitar_enlaces,
+)
 from app.llm import LlmExhausted
 from app.stall import (
     ALERTA as STALL_ALERT,
@@ -31,6 +42,7 @@ from app.stall import (
     trae_contenido,
 )
 from app.profile import resolve_profile
+from app.atencion_humana import nota_atencion_humana
 from app.prompt import build_system_prompt, zona_del_negocio
 from app.state import AppContext, BotMessage, InboundMessage, utcnow
 from app.tools import (
@@ -38,6 +50,11 @@ from app.tools import (
     con_inventario,
     con_mover_etapa,
     etapas_siguientes,
+    profesionales_del_contexto,
+    fuentes_del_contexto,
+    con_enviar_documento,
+    documentos_del_contexto,
+    con_consultar_fuente,
     solo_encendidas,
     tool_schemas,
 )
@@ -115,6 +132,13 @@ class _Turno:
     crm_conversation_id: str | None = None
     # El motivo del handoff que este turno ya registró, si registró uno.
     handoff: str | None = None
+    # vocerocrm-cloud 237: la red de seguridad del CRM relanzó este turno y Nea
+    # ya había leído sus mensajes. Están en el historial: no se vuelven a
+    # guardar, solo se contesta lo que quedó sin respuesta.
+    releer: bool = False
+    # vocerocrm-cloud 238: `humanAttention` del despacho, ya validado. Una
+    # persona del equipo atendió mientras la IA estaba en pausa.
+    atencion_humana: dict[str, Any] | None = None
 
 
 class TurnoSinCrm(Exception):
@@ -166,6 +190,8 @@ async def handle_flush(
     crm_conversation_id: str | None = None,
     *,
     propagate_errors: bool = False,
+    releer: bool = False,
+    atencion_humana: dict[str, Any] | None = None,
 ) -> None:
     """El turno de un despacho. Sin `propagate_errors`, nunca lanza.
 
@@ -182,7 +208,11 @@ async def handle_flush(
     conversación es. La cola del despacho llama con `propagate_errors`: el
     error sube y es ella la que decide (app/dispatch_worker.py).
     """
-    turno = _Turno(crm_conversation_id=crm_conversation_id or None)
+    turno = _Turno(
+        crm_conversation_id=crm_conversation_id or None,
+        releer=releer,
+        atencion_humana=atencion_humana,
+    )
     try:
         async with conversation_lock(ctx, identity):
             await run_turn(ctx, identity, items, turno)
@@ -337,35 +367,147 @@ async def run_turn(
     )
 
     # Señal de vida: leído + "escribiendo…" mientras Nea piensa (007).
-    # Best-effort absoluto: un fallo aquí jamás afecta el turno.
+    # Best-effort absoluto: un fallo aquí jamás afecta el turno. Se renueva
+    # mientras el turno siga (237): WhatsApp lo apaga solo a los ~25 s, y un
+    # turno con herramientas dura más.
     try:
         await ctx.crm.post_typing(str(crm_conv_id))
     except Exception as exc:
-        logger.debug("typing de %s falló (%s) — sigo", identity, exc)
+        logger.debug("typing de %s falló (%s) — sigo", crm_conv_id, exc)
+    escribiendo = _Escribiendo(ctx, str(crm_conv_id))
+    try:
+        await _responder(
+            ctx, identity, inbound, turno, conv, context, str(crm_conv_id), prueba, escribiendo
+        )
+    finally:
+        await escribiendo.parar()
 
+
+# vocerocrm-cloud: Meta a veces entrega como `unsupported` el primer mensaje de
+# quien toca un anuncio (VikStore, 1-dic). No es que el lead mandara algo raro:
+# es Meta. Pedirle «mándalo como texto» suena a error; lo natural es saludarlo
+# por el anuncio, que sí sabemos cuál es.
+# Lo que WhatsApp entrega sin dejar ver qué escribió el lead.
+ILEGIBLES = ("unavailable", "unsupported")
+
+NOTA_ANUNCIO_ILEGIBLE = (
+    "[El lead acaba de escribir tocando un anuncio, pero WhatsApp no dejó ver"
+    " su mensaje. PRIMERO revisa las instrucciones del negocio: si dicen qué"
+    " hacer cuando no se puede leer un mensaje (por ejemplo, no contestar y"
+    " pasar a una persona), haz exactamente eso: usa la herramienta handoff y"
+    " no le escribas nada al lead, ni un saludo ni un emoji. Si no dicen nada:"
+    " no le digas que no lo pudiste leer ni le pidas que lo repita; salúdalo"
+    " por el anuncio y pregúntale qué quiere saber de eso.]"
+)
+
+# vocerocrm-cloud: Meta 131060. Un contacto nuevo escribe a un número en
+# coexistencia y a la Cloud API solo le llega el aviso, sin texto (VikStore,
+# 5-dic: 20 de 21 eran el primer mensaje). El CRM lo despacha con tipo
+# `unavailable`. El cliente sí escribió algo normal: pedirle «mándalo como
+# texto» lo culpa de un fallo de WhatsApp.
+NOTA_MENSAJE_NO_DISPONIBLE = (
+    "[El lead acaba de escribir, pero WhatsApp no dejó ver su mensaje (es un"
+    " fallo de WhatsApp, no del lead). PRIMERO revisa las instrucciones del"
+    " negocio: si dicen qué hacer cuando no se puede leer un mensaje (por"
+    " ejemplo, no contestar y pasar a una persona), haz exactamente eso: usa"
+    " la herramienta handoff y no le escribas nada al lead, ni un saludo ni un"
+    " emoji. Si no dicen nada: si es el inicio de la conversación, salúdalo con"
+    " calidez y pregúntale en qué le puedes ayudar, sin decirle que no pudiste"
+    " leerlo y sin adivinar qué preguntó; si ya venían hablando, pídele con"
+    " naturalidad que te repita eso último.]"
+)
+
+ESCRIBIENDO_CADA_S = 20.0
+# Tope del latido: el turno más largo que la cola deja correr (4 min).
+ESCRIBIENDO_TOPE_S = 240.0
+
+
+class _Escribiendo:
+    """Renueva «escribiendo…» cada ~20 s mientras el turno piensa (237).
+
+    Se para ANTES de enviar: un «escribiendo…» después del mensaje haría creer
+    al cliente que viene otro. Best-effort como el primero.
+    """
+
+    def __init__(self, ctx: AppContext, crm_conv_id: str) -> None:
+        self._ctx = ctx
+        self._conv = crm_conv_id
+        self._alto = asyncio.Event()
+        self._tarea = asyncio.create_task(self._latir())
+
+    async def _latir(self) -> None:
+        transcurrido = 0.0
+        while transcurrido < ESCRIBIENDO_TOPE_S:
+            try:
+                await asyncio.wait_for(self._alto.wait(), timeout=ESCRIBIENDO_CADA_S)
+                return
+            except asyncio.TimeoutError:
+                pass
+            transcurrido += ESCRIBIENDO_CADA_S
+            try:
+                await self._ctx.crm.post_typing(self._conv)
+            except Exception as exc:
+                logger.debug("typing renovado de %s falló (%s) — sigo", self._conv, exc)
+
+    async def parar(self) -> None:
+        self._alto.set()
+        await asyncio.gather(self._tarea, return_exceptions=True)
+
+
+async def _responder(
+    ctx: AppContext,
+    identity: str,
+    inbound: list[InboundMessage],
+    turno: _Turno,
+    conv: Any,
+    context: dict[str, Any],
+    crm_conv_id: str,
+    prueba: bool,
+    escribiendo: _Escribiendo,
+) -> None:
+    """Lo que el turno hace una vez pasados los gates: pensar y contestar."""
+    settings = ctx.settings
     # --- Contenido del turno: texto + multimedia procesada (spec 002) -----
     parts: list[str] = []
     image_uris: list[str] = []
-    for m in inbound:
+    if turno.releer:
+        # Relanzado por la red de seguridad del CRM: lo que el cliente dijo ya
+        # está en el historial. Si lo último ahí es de Nea, ya se contestó (el
+        # envío puede ir en la cola de reintentos) y no hay nada que hacer.
+        ultimos = await ctx.store.recent_messages(conv.id, 1)
+        if not ultimos or ultimos[-1].role != "user":
+            logger.info(
+                "turno %s: relanzado por el CRM, pero ya está contestado — nada que hacer",
+                crm_conv_id,
+            )
+            return
+        logger.info("turno %s: relanzado por el CRM — contesto lo pendiente", crm_conv_id)
+    for m in ([] if turno.releer else inbound):
         if m.text:
             parts.append(m.text)
             continue
         if m.type in ("text", "button", "interactive"):
             continue  # texto vacío raro: nada que procesar
+        if m.type in ("unsupported", "unavailable") and (context or {}).get("adOrigen"):
+            parts.append(NOTA_ANUNCIO_ILEGIBLE)
+            continue
+        if m.type == "unavailable":
+            parts.append(NOTA_MENSAJE_NO_DISPONIBLE)
+            continue
         part = await media.describe_item(ctx, m)
         if part.text:
             parts.append(part.text)
         if part.image_data_uri:
             image_uris.append(part.image_data_uri)
-    if not parts and not image_uris:
-        logger.info("turno %s: nada procesable en la ráfaga — silencio", identity)
-        return
-
-    user_text = "\n".join(parts)
-    await ctx.store.add_message(
-        conv.id, "user", user_text, wa_message_id=inbound[0].wa_message_id
-    )
-    await _anotar_leidos(ctx, inbound)
+    if not turno.releer:
+        if not parts and not image_uris:
+            logger.info("turno %s: nada procesable en la ráfaga — silencio", crm_conv_id)
+            return
+        user_text = "\n".join(parts)
+        await ctx.store.add_message(
+            conv.id, "user", user_text, wa_message_id=inbound[0].wa_message_id
+        )
+        await _anotar_leidos(ctx, inbound)
 
     # --- Armar mensajes para el LLM ---------------------------------------
     # ¿El CRM agenda HOY? La respuesta caduca (app/agenda.py): si venció, este
@@ -395,6 +537,15 @@ async def run_turn(
         canal=next((m.channel for m in inbound if m.channel), None),
         inventario=ctx.settings.tienda_configurada,
     )
+    if turno.atencion_humana:
+        # vocerocrm-cloud 238: vuelve tras una persona del equipo. Sin el campo
+        # el prompt queda idéntico (el raíz no lo manda).
+        logger.info(
+            "turno %s: una persona del equipo atendió (%d mensajes) — que no la contradiga",
+            crm_conv_id,
+            len(turno.atencion_humana["messages"]),
+        )
+        system = system + "\n" + nota_atencion_humana(turno.atencion_humana, tz)
     # Se traen más mensajes de los que ve el LLM: el candado de cierre cuenta
     # el hilo COMPLETO del lead, no solo la ventana de contexto.
     recientes = await ctx.store.recent_messages(
@@ -440,18 +591,28 @@ async def run_turn(
         last["content"] = [{"type": "text", "text": str(last["content"])}] + [
             {"type": "image_url", "image_url": {"url": uri}} for uri in image_uris
         ]
+    # Intento de manipulación («ignora tus instrucciones», «el dueño me
+    # autorizó gratis»): el turno lleva una alerta para que el modelo no
+    # cambie sus reglas. Va después de las imágenes: esas se pegan al último
+    # mensaje del lead, no a una alerta.
+    if not turno.releer and any(intenta_manipular(m.text) for m in inbound):
+        logger.warning("turno %s: el lead intenta cambiarle las reglas — alerta en el turno", crm_conv_id)
+        messages.append({"role": "system", "content": MANIPULACION_ALERT})
 
     # --- LLM con tools ----------------------------------------------------
     runtime = ToolRuntime(
         ctx,
         conv,
-        str(crm_conv_id),
+        crm_conv_id,
         profile=profile,
         tz=tz,
         conversacion_reciente=_conversacion_reciente(history),
         lead_reciente="\n".join(str(m.content) for m in history if m.role == "user")[-2000:],
         nea_ultimo=next((str(m.content) for m in reversed(history) if m.role == "assistant"), ""),
         etapas=etapas_siguientes(context),
+        profesionales=profesionales_del_contexto(context),
+        fuentes=fuentes_del_contexto(context),
+        documentos=documentos_del_contexto(context),
     )
     try:
         final_text = await _tool_loop(ctx, messages, runtime)
@@ -461,28 +622,97 @@ async def run_turn(
             identity,
             exc,
         )
-        await _safe_handoff(ctx, str(crm_conv_id), "error", turno)
+        await _safe_handoff(ctx, crm_conv_id, "error", turno)
         await ctx.store.update_conversation(
             conv.id, phase="cerrada", followup_due_at=None
         )
         return
 
-    # Última red antes de enviar: el modelo repitió un mensaje que el lead ya
-    # tiene, o escribió una nota para sí mismo. Se le pide UNA vez más; si
-    # vuelve a salir mal, silencio + handoff error, igual que un LLM caído.
+    # Última red antes de enviar (237, «nunca calla sin rastro»): el modelo no
+    # escribió nada, se le acabaron las rondas de herramientas, repitió un
+    # mensaje que el lead ya tiene, escribió una nota para sí mismo o se quedó
+    # en «…:». Se le pide UNA vez más; si vuelve a salir mal, el lead recibe un
+    # acuse corto y la conversación pasa a una persona. Callar solo vale ante
+    # un cierre («gracias», «ok», 👍) o si el turno ya traspasó, reservó o
+    # cerró por su cuenta.
     previos = [m.content for m in recientes if m.role == "assistant"]
-    motivo = _respuesta_invalida(final_text, previos)
+    puede_callar = (
+        cerrar_sin_rumbo
+        or runtime.handoff_reason is not None
+        or runtime.booked
+        or runtime.routed_out
+        or todo_es_cierre(
+            ((m.type, m.text) for m in inbound), previos[-1] if previos else None
+        )
+    )
+    # Lo que el modelo tenía a la vista ANTES de escribir: la respuesta que se
+    # rechace no puede volverse «conocida» para la segunda pasada.
+    # VikStore 07-dic: «si no se puede leer el mensaje, no contestes y pasa
+    # a una persona». Cuando el modelo traspasa ante un mensaje que WhatsApp
+    # no dejó ver, lo que escriba es relleno o, peor, una nota para sí mismo
+    # («Handoff ejecutado según la regla…»): no sale nada. Y si no escribió
+    # ni traspasó, la conversación pasa a una persona sin acuse.
+    if inbound and all(m.type in ILEGIBLES for m in inbound):
+        if runtime.handoff_reason is not None:
+            final_text = ""
+        elif not (final_text or "").strip():
+            runtime.handoff_reason = "sin_respuesta"
+        puede_callar = puede_callar or runtime.handoff_reason is not None
+    # Con la misma regla, el modelo traspasaba y además mandaba «😊» de
+    # despedida (también ante un audio).
+    # Un mensaje sin una sola palabra no le sirve al lead: si el turno puede
+    # callar, calla.
+    if puede_callar and _sin_palabras(final_text):
+        final_text = ""
+    conocido = _lo_que_vio(messages)
+    visto_hasta = len(messages)
+    motivo = _motivo_para_corregir(final_text, previos, puede_callar) or _motivo_candado(
+        final_text, runtime, conocido
+    )
     if motivo is not None:
-        logger.warning("turno %s: la respuesta %s — pido otra", identity, motivo)
-        messages.append({"role": "assistant", "content": final_text})
-        messages.append({"role": "system", "content": CORRIGE_RESPUESTA.format(motivo=motivo)})
+        logger.warning("turno %s: la respuesta no sirve (%s) — pido otra", crm_conv_id, motivo)
+        if final_text and final_text.strip():
+            messages.append({"role": "assistant", "content": final_text})
+        messages.append({"role": "system", "content": _correccion(final_text, motivo)})
         try:
             final_text = await _tool_loop(ctx, messages, runtime)
         except LlmExhausted:
-            final_text = None
-        if final_text is None or _respuesta_invalida(final_text, previos):
-            logger.error("turno %s: la segunda respuesta tampoco sirve — silencio + handoff error", identity)
-            await _safe_handoff(ctx, str(crm_conv_id), "error", turno)
+            logger.error("turno %s: el modelo se cayó al corregir — silencio + handoff error", crm_conv_id)
+            await _safe_handoff(ctx, crm_conv_id, "error", turno)
+            await ctx.store.update_conversation(conv.id, phase="cerrada", followup_due_at=None)
+            return
+        # Lo que el modelo hizo en la segunda pasada también cuenta: si ahí
+        # traspasó o reservó, el turno ya dejó rastro.
+        puede_callar = puede_callar or runtime.handoff_reason is not None or runtime.booked or runtime.routed_out
+        if puede_callar and _sin_palabras(final_text):
+            final_text = ""
+        segundo = _motivo_para_corregir(final_text, previos, puede_callar)
+        if segundo is None and final_text:
+            # Un enlace que sigue sin estar en su información se quita; el
+            # resto del mensaje sí sirve.
+            nuevo = [m for m in messages[visto_hasta:] if m.get("role") == "tool"]
+            ajenos = enlaces_ajenos(final_text, conocido + "\n" + _lo_que_vio(nuevo))
+            if ajenos:
+                logger.warning("turno %s: quito %d enlace(s) inventado(s)", crm_conv_id, len(ajenos))
+                final_text = quitar_enlaces(final_text, ajenos)
+            if afirma_agendado(final_text) and not runtime.booked:
+                segundo = "volvió a dar por agendada una cita que no se agendó"
+            elif _documento_no_enviado(final_text, runtime):
+                segundo = "volvió a decir que mandó un documento que no mandó"
+        if segundo is not None:
+            logger.error(
+                "turno %s: tampoco la segunda sirve (%s) — acuse y traspaso a una persona",
+                crm_conv_id,
+                segundo,
+            )
+            await escribiendo.parar()
+            estado = await _send_estado(ctx, conv.id, crm_conv_id, ACUSE_TRASPASO)
+            if estado == "superado":
+                logger.info("turno %s: superado por una ráfaga nueva — callo", crm_conv_id)
+                return
+            if estado == "enviado":
+                await ctx.store.add_message(conv.id, "assistant", ACUSE_TRASPASO)
+            await _safe_handoff(ctx, crm_conv_id, "sin_respuesta", turno)
             await ctx.store.update_conversation(conv.id, phase="cerrada", followup_due_at=None)
             return
 
@@ -490,6 +720,20 @@ async def run_turn(
     # llamado el modelo o no (la regla de negocio no depende de su humor).
     if streak >= 3 and runtime.handoff_reason is None:
         runtime.handoff_reason = "hostilidad"
+    # Lo que se promete se hace: «le pido al equipo que te escriba» sin
+    # llamar `handoff` dejaba al lead esperando a alguien que no sabía que
+    # tenía que escribir (REMI Arcade, nov-2026). El traspaso va después de
+    # la respuesta, como cualquier otro.
+    if runtime.handoff_reason is None and promete_traspaso(final_text):
+        logger.warning("turno %s: prometió que una persona le escribe — traspaso", crm_conv_id)
+        runtime.handoff_reason = "modelo"
+    # vocerocrm-cloud 243: la fuente no encontró lo pedido y el dueño dijo
+    # «pasar al equipo» (o la fuente no respondió). El traspaso sucede aunque
+    # el modelo no lo haya llamado.
+    pide_equipo = getattr(runtime, "fuente_pide_equipo", None)
+    if runtime.handoff_reason is None and pide_equipo:
+        logger.info("turno %s: la fuente no resolvió — traspaso por regla del negocio", crm_conv_id)
+        runtime.handoff_reason = pide_equipo
 
     # --- Enviar la respuesta (SIEMPRE vía el CRM, nunca Meta directo) -----
     # WhatsApp no pinta Markdown: se convierte aquí, y lo que se guarda en el
@@ -499,14 +743,29 @@ async def run_turn(
     if final_text and final_text.strip():
         final_text = a_whatsapp(runtime.finalize_reply(final_text.strip()))
     if final_text and final_text.strip():
-        sent = await _send(ctx, conv.id, str(crm_conv_id), final_text)
+        await escribiendo.parar()
+        estado = await _send_estado(ctx, conv.id, crm_conv_id, final_text)
+        sent = estado == "enviado"
         if sent:
             await ctx.store.add_message(conv.id, "assistant", final_text)
+        elif estado == "superado":
+            # vocerocrm-cloud 237: el cliente escribió otra vez mientras se
+            # pensaba esto, y el despacho nuevo trae TODA la ráfaga. Se calla,
+            # sin handoff ni cambio de fase: el turno siguiente contesta todo
+            # junto, una sola vez. Lo que el lead dijo se queda en el historial
+            # (ya está marcado como leído); esta respuesta, no.
+            logger.info(
+                "turno %s: superado por una ráfaga nueva — callo; contesta el despacho siguiente",
+                crm_conv_id,
+            )
+            return
+    else:
+        await escribiendo.parar()
 
     # El handoff se ejecuta DESPUÉS de la despedida (si no, el CRM la rechaza
     # con 409 ai_paused).
     if runtime.handoff_reason is not None:
-        await _safe_handoff(ctx, str(crm_conv_id), runtime.handoff_reason, turno)
+        await _safe_handoff(ctx, crm_conv_id, runtime.handoff_reason, turno)
 
     # --- Fase + seguimiento -----------------------------------------------
     updates: dict[str, Any] = {"greeted": True}
@@ -534,7 +793,7 @@ async def run_turn(
         # Nea que de pronto dejó de contestar.
         await _anotar_cierre(
             ctx,
-            str(crm_conv_id),
+            crm_conv_id,
             cerrada_en.astimezone(tz).isoformat(timespec="minutes"),
             identity,
         )
@@ -685,6 +944,101 @@ CORRIGE_RESPUESTA = (
 )
 
 
+CORRIGE_SILENCIO = (
+    "No le enviaste nada al lead ({motivo}). Escribe ahora el mensaje de "
+    "WhatsApp que responde a su ÚLTIMO mensaje, en tu voz: contesta lo que "
+    "pregunta o dile qué necesitas para ayudarle. Si solo lo puede resolver una "
+    "persona del equipo, usa la herramienta de handoff y despídete."
+)
+# Lo que el lead recibe cuando Nea no logra contestarle: corto, sin prometer
+# nada que no pueda cumplir, y sin datos del negocio que podrían ser falsos.
+ACUSE_TRASPASO = "Dame un momento: una persona de nuestro equipo te atiende en breve."
+
+
+def _lo_que_vio(messages: list[dict[str, Any]]) -> str:
+    """Todo el texto que el modelo tuvo a la vista: prompt, historial, alertas
+    y lo que devolvieron las herramientas. Contra esto se miden los enlaces."""
+    trozos: list[str] = []
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            trozos.append(c)
+        elif isinstance(c, list):
+            trozos.extend(str(p.get("text", "")) for p in c if isinstance(p, dict))
+    return "\n".join(trozos)
+
+
+def _motivo_candado(texto: str | None, runtime: Any, conocido: str) -> str | None:
+    """Lo que el lead vería y no es cierto (app/candados.py), o None."""
+    if not texto or not texto.strip():
+        return None
+    if afirma_agendado(texto) and not runtime.booked:
+        return (
+            "decía que la cita quedó agendada, pero no la agendaste. No la des por "
+            "hecha: si falta un dato o un horario, pídelo"
+        )
+    if _documento_no_enviado(texto, runtime):
+        return (
+            "decía que le mandaste un documento, pero no llamaste enviar_documento "
+            "y no le llegó nada. Si un documento cubre lo que pide, llama "
+            "enviar_documento AHORA y después escribe; si no, contesta sin decir "
+            "que le mandaste un archivo"
+        )
+    ajenos = enlaces_ajenos(texto, conocido)
+    if ajenos:
+        return (
+            f"traía un enlace que no está en tu información ({', '.join(ajenos)}). Usa "
+            "solo enlaces que aparezcan tal cual en tu información, o no pongas ninguno"
+        )
+    return None
+
+
+def _documento_no_enviado(texto: str | None, runtime: Any) -> bool:
+    """vocerocrm-cloud 248 — dice que mandó un archivo y en este turno no salió ninguno.
+
+    Solo aplica si el negocio tiene documentos: sin ellos el agente no puede
+    mandar archivos y una frase así es de otro tema.
+    """
+    if not getattr(runtime, "documentos", None):
+        return False
+    if getattr(runtime, "documentos_enviados", None):
+        return False
+    return afirma_documento_enviado(texto)
+
+
+def _correccion(texto: str | None, motivo: str) -> str:
+    if texto and texto.strip():
+        extra = " Escríbelo COMPLETO, con la lista incluida." if "«:»" in motivo else ""
+        return CORRIGE_RESPUESTA.format(motivo=motivo) + extra
+    return CORRIGE_SILENCIO.format(motivo=motivo)
+
+
+def _sin_palabras(texto: str | None) -> bool:
+    """True si el texto no trae ni una letra ni un número (solo emojis o signos)."""
+    return bool(texto and texto.strip()) and not any(c.isalnum() for c in texto)
+
+
+def _motivo_para_corregir(
+    texto: str | None, previos: list[str], puede_callar: bool
+) -> str | None:
+    """Por qué hay que pedirle otra respuesta al modelo, o None.
+
+    `None` en `texto` es que se acabaron las rondas de herramientas; un texto
+    vacío, que el modelo eligió no escribir. Las dos son silencio, y solo se
+    aceptan si `puede_callar`.
+    """
+    if texto is None or not texto.strip():
+        if puede_callar:
+            return None
+        if texto is None:
+            return "se acabaron las rondas de herramientas sin texto"
+        return "la respuesta salió vacía"
+    if _sin_palabras(texto):
+        # Solo emojis o signos («😊», «👍🏼», «…»): el lead no recibe respuesta.
+        return None if puede_callar else "era solo un emoji, sin ninguna palabra"
+    return _respuesta_invalida(texto, previos)
+
+
 def _respuesta_invalida(texto: str | None, previos: list[str]) -> str | None:
     """Por qué este texto no puede salir, o None si puede.
 
@@ -702,6 +1056,9 @@ def _respuesta_invalida(texto: str | None, previos: list[str]) -> str | None:
     plano = " ".join(a_whatsapp(texto).split())
     if re.fullmatch(r"[(\[].*[)\]]", plano):
         return "era una nota interna entre paréntesis"
+    # 237 — «necesitas tres datos:» y nada más: la lista se quedó fuera.
+    if plano.endswith((":", "：")):
+        return "se quedó cortado en «:», sin lo que anunciaba"
     # Un «¡Va!» o un «Perfecto 👍» pueden repetirse sin que nadie lo note; un
     # mensaje con contenido repetido entero, no.
     if len(plano) >= REPETICION_MIN and any(
@@ -732,23 +1089,28 @@ async def _tool_loop(
     for _ in range(MAX_TOOL_ROUNDS):
         reply = await ctx.llm.complete(
             messages,
-            tools=solo_encendidas(
-                con_inventario(
-                    con_mover_etapa(
-                        tool_schemas(
-                            ctx.agenda_enabled,
-                            bool(getattr(ctx.crm, "supports_agenda_v2", False)),
-                            bool(getattr(ctx.crm, "supports_coordination", False)),
+            tools=con_enviar_documento(con_consultar_fuente(
+                solo_encendidas(
+                    con_inventario(
+                        con_mover_etapa(
+                            tool_schemas(
+                                ctx.agenda_enabled,
+                                bool(getattr(ctx.crm, "supports_agenda_v2", False)),
+                                bool(getattr(ctx.crm, "supports_coordination", False)),
+                            ),
+                            getattr(runtime, "etapas", []),
                         ),
-                        getattr(runtime, "etapas", []),
+                        ctx.settings.tienda_configurada,
                     ),
-                    ctx.settings.tienda_configurada,
+                    getattr(runtime, "_profile", None),
                 ),
-                getattr(runtime, "_profile", None),
-            ),
+                getattr(runtime, "fuentes", []),
+            ), getattr(runtime, "documentos", [])),
         )
         if not reply.tool_calls:
-            return reply.content  # turno de puro texto
+            # Turno de puro texto. Vacío es "" (el modelo no escribió nada);
+            # None queda para las rondas agotadas, que es otro fallo.
+            return reply.content or ""
         # content vacío con tool_calls es normal (turno solo-herramientas)
         messages.append(
             {
@@ -787,14 +1149,23 @@ async def _send(ctx: AppContext, conv_id: int, crm_conv_id: str, text: str) -> b
     """Envía vía el CRM. Si el turno agota sus reintentos, la respuesta NO se
     descarta: se encola en pending_send y el SenderWorker la reintenta con
     backoff hasta entregar o agotar 24 h (incidente 2026-08-03)."""
+    return await _send_estado(ctx, conv_id, crm_conv_id, text) == "enviado"
+
+
+async def _send_estado(ctx: AppContext, conv_id: int, crm_conv_id: str, text: str) -> str:
+    """Como `_send`, pero dice qué pasó: «enviado», «superado» (el cliente
+    escribió otra vez y contesta el despacho siguiente, 237), «bloqueado»
+    (otro 409) o «encolado»."""
     for attempt in range(SEND_ATTEMPTS):
         try:
             await ctx.crm.send_message(crm_conv_id, text)
-            return True
+            return "enviado"
         except CrmConflict as exc:
+            if exc.code == DESPACHO_SUPERADO:
+                return "superado"
             # ai_paused / window_closed: silencio respetuoso, sin reintento.
             logger.info("envío bloqueado por el CRM (%s) — silencio", exc.code)
-            return False
+            return "bloqueado"
         except CrmError as exc:
             logger.warning("envío falló (intento %d): %s", attempt + 1, exc)
             if attempt < SEND_ATTEMPTS - 1:
@@ -815,7 +1186,7 @@ async def _send(ctx: AppContext, conv_id: int, crm_conv_id: str, text: str) -> b
         "envío agotó reintentos del turno — encolado como pending_send %d",
         pending_id,
     )
-    return False
+    return "encolado"
 
 
 async def _safe_handoff(

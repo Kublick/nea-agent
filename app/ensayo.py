@@ -106,10 +106,57 @@ class CrmDeEnsayo:
         )
         return consulta
 
-    async def list_bookings(self, conversation_id: str) -> list[dict[str, Any]]:
+    def _vigentes(self) -> list[dict[str, Any]]:
+        """Las citas agendadas: las del ensayo y, una vez, la que ya traía el
+        contexto (`booking.next`), para ensayar «muéveme mi cita»."""
+        booking = self._contexto.get("booking")
+        nxt = booking.get("next") if isinstance(booking, dict) else None
+        if isinstance(nxt, dict) and nxt.get("id") and not any(c["id"] == nxt["id"] for c in self.citas):
+            self.citas.append(
+                {
+                    "id": nxt["id"],
+                    "startUtc": nxt.get("startUtc"),
+                    "label": nxt.get("label"),
+                    "status": "agendada",
+                    "reminderConsent": False,
+                    "selectionToken": f"sel_ensayo_{len(self.citas) + 1}",
+                }
+            )
         return [c for c in self.citas if c["status"] == "agendada"]
 
+    async def list_bookings(self, conversation_id: str) -> list[dict[str, Any]]:
+        return self._vigentes()
+
+    async def buscar_en_fuente(self, conversation_id: str, source_id: str, query: str) -> dict[str, Any]:
+        """vocerocrm-cloud 243: consultar es lectura; en el ensayo va de verdad."""
+        r = await self._lectura.buscar_en_fuente(conversation_id, source_id, query)
+        self.eventos.append(
+            {
+                "type": "source_lookup",
+                "source": source_id,
+                "query": query,
+                "found": len(r.get("found") or []),
+                "similar": len(r.get("similar") or []),
+            }
+        )
+        return r
+
     # -------------------------------------------- escritura (simulada) ---
+
+    async def enviar_documento(
+        self, conversation_id: str, document_id: str, reenviar: bool = False
+    ) -> dict[str, Any]:
+        """vocerocrm-cloud 248: en el ensayo no sale ningún archivo."""
+        nombre = next(
+            (
+                d.get("name")
+                for d in (self._contexto.get("documents") or [])
+                if isinstance(d, dict) and d.get("id") == document_id
+            ),
+            None,
+        )
+        self.eventos.append({"type": "document", "documentId": document_id, "name": nombre})
+        return {"message": {"id": f"msg_ensayo_doc_{len(self.eventos)}", "status": "sent"}, "simulated": True}
 
     async def send_message(self, conversation_id: str, text: str, dispatch_id: str = "") -> dict[str, Any]:
         self._n += 1
@@ -142,7 +189,14 @@ class CrmDeEnsayo:
         self.eventos.append({"type": "coordination_consent", "consent": consent})
         return {"ok": True, "simulated": True}
 
-    async def create_booking(self, conversation_id: str, start_utc: str, reminder_consent: bool = False) -> dict[str, Any]:
+    async def create_booking(
+        self, conversation_id: str, start_utc: str, reminder_consent: bool = False, additional: bool = False
+    ) -> dict[str, Any]:
+        # Lo mismo que el CRM de verdad: con una cita por delante, reservar es
+        # un «muévela» mal leído salvo que sea una cita de más a propósito.
+        vigentes = self._vigentes()
+        if vigentes and not additional:
+            raise CrmConflict("ya_tiene_cita", {"ok": False, "code": "ya_tiene_cita", "bookings": vigentes})
         cita = {
             "id": f"bk_ensayo_{len(self.citas) + 1}",
             "startUtc": start_utc,
@@ -159,7 +213,7 @@ class CrmDeEnsayo:
         return {"ok": True, **cita, "meetingLink": None, "linkPending": False, "simulated": True}
 
     async def reschedule_booking(self, conversation_id: str, start_utc: str, selection_token: str | None = None) -> dict[str, Any]:
-        vigentes = [c for c in self.citas if c["status"] == "agendada"]
+        vigentes = self._vigentes()
         if not vigentes:
             raise CrmConflict("no_booking", {})
         cita = next((c for c in vigentes if c["selectionToken"] == selection_token), vigentes[-1])
@@ -169,7 +223,7 @@ class CrmDeEnsayo:
         return {"ok": True, **cita, "meetingLink": None, "linkPending": False, "simulated": True}
 
     async def cancel_booking(self, conversation_id: str, selection_token: str, confirmation: bool) -> dict[str, Any]:
-        cita = next((c for c in self.citas if c["selectionToken"] == selection_token), None)
+        cita = next((c for c in self._vigentes() if c["selectionToken"] == selection_token), None)
         if cita is None:
             raise CrmConflict("no_booking", {})
         cita["status"] = "cancelada"
@@ -288,8 +342,19 @@ async def ensayar(ctx: AppContext, payload: dict[str, Any]) -> dict[str, Any]:
     llm = registro.llm_de_ensayo(org_id, slug, config_ia, ctx.settings, ficha)
 
     store = MemoryStore()
+    historial = payload.get("history") or []
+    settings = ctx.settings
+    if historial:
+        # «Generar respuesta con IA» ensaya sobre una conversación REAL, casi
+        # siempre larga y atendida por una persona: con la ventana de siempre
+        # (HISTORY_WINDOW, 10) el modelo solo veía los últimos mensajes y
+        # contestaba como si la conversación empezara ahí. Ve todo lo que el
+        # CRM mandó, más los turnos del propio ensayo.
+        ventana = len(historial) + 2 * len(payload["turns"]) + 2
+        settings = settings.model_copy(update={"history_window": max(settings.history_window, ventana)})
     ctx_ensayo = replace(
         ctx,
+        settings=settings,
         store=store,
         crm=crm,
         llm=llm,
@@ -304,13 +369,18 @@ async def ensayar(ctx: AppContext, payload: dict[str, Any]) -> dict[str, Any]:
     # El historial que ya traía la ventana de chat entra a la memoria del
     # ensayo, no a la de Nea: así el turno nuevo lo lee como cualquier otro.
     conv = await store.get_or_create_conversation(identity, org_id, slug)
-    historial = payload.get("history") or []
     for m in historial:
         await store.add_message(conv.id, "user" if m["role"] == "customer" else "assistant", _texto(m["text"]) or "")
+    ultimo = await store.recent_messages(conv.id, 1)
     await store.update_conversation(
         conv.id,
         crm_conversation_id=conversation_id,
         greeted=any(m["role"] == "agent" for m in historial),
+        # El candado de cierre cuenta los mensajes del lead «sin avance». Ese
+        # historial ya lo atendió alguien (casi siempre una persona tras un
+        # handoff): contarlo hacía que en cualquier conversación larga el
+        # borrador saliera como UNA línea de despedida. Cuenta desde el ensayo.
+        stall_since_message_id=ultimo[-1].id if ultimo else 0,
     )
 
     resultado: list[dict[str, Any]] = []
